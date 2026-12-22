@@ -1,11 +1,23 @@
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.core import callback
+from homeassistant.util import dt as dt_util
 
 import logging
 
 from . import NukiEntity, NukiOpenerRingSuppressionEntity
-from .planning import AUTH_ICONS, auth_attributes, auth_object_id, removed_auths
+from .constants import DOMAIN
+from .planning import (
+    AUTH_ICONS,
+    AUTH_SEEN_OPTION,
+    AUTH_SLOT_OPTION,
+    adoptable_auth_row,
+    auth_attributes,
+    auth_object_id,
+    auth_slot,
+    removed_auths,
+)
 from .states import LockModes
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,9 +34,72 @@ async def async_setup_entry(
     known = set()
     auth_entities = {}
 
+    def _has_live_entity(entity_id):
+        state = hass.states.get(entity_id)
+        return state is not None and not state.attributes.get("restored")
+
+    def _adopt_registry_row(entity):
+        """Hand a re-created authorization the registry row of its old switch.
+
+        A Nuki Web sync can drop an entry and bring it back under a new Web id
+        while the lock still holds the same entry. Without this the switch would
+        come back as a second entity ("…_2") and automations would keep
+        addressing the dead one.
+        """
+        try:
+            slot = auth_slot(entity.auth_data)
+            if slot is None:
+                return
+            registry = er.async_get(hass)
+            prefix = "nuki-%s-" % entity.device_id
+            rows = [
+                (
+                    row.entity_id,
+                    row.unique_id,
+                    (row.options.get(DOMAIN) or {}).get(AUTH_SLOT_OPTION),
+                    (row.options.get(DOMAIN) or {}).get(AUTH_SEEN_OPTION),
+                )
+                for row in er.async_entries_for_config_entry(registry, entry.entry_id)
+                if row.domain == "switch"
+                and row.unique_id.startswith(prefix)
+                and row.unique_id.endswith("_auth_entry")
+                # A row that still has a live entity is not an orphan
+                and not _has_live_entity(row.entity_id)
+            ]
+            live = {
+                "nuki-%s-%s_auth_entry" % (entity.device_id, auth_id)
+                for auth_id in entity.data.get("web_auth", {})
+            }
+            if registry.async_get_entity_id("switch", DOMAIN, entity.unique_id):
+                return
+            entity_id = adoptable_auth_row(slot, rows, live - {entity.unique_id}, dt_util.now().date())
+            if entity_id is None:
+                return
+            registry.async_update_entity(entity_id, new_unique_id=entity.unique_id)
+            _LOGGER.info(
+                "Authorization %s came back from Nuki Web under a new id, %s keeps standing for it",
+                slot.get("auth_id"), entity_id,
+            )
+        except Exception as err:  # never let bookkeeping stop the switches
+            _LOGGER.warning("Could not re-link a re-created authorization: %s", err)
+
+    async def _swap(gone_entities, new_entities):
+        # Removals first: a re-created entry may take over a removed switch's row.
+        for entity in gone_entities:
+            try:
+                await entity.async_remove()
+            except Exception as err:
+                _LOGGER.warning("Could not remove %s: %s", entity.entity_id, err)
+        for entity in new_entities:
+            if isinstance(entity, AuthEntry):
+                _adopt_registry_row(entity)
+        if new_entities:
+            async_add_entities(new_entities)
+
     @callback
     def _add_new():
         new = []
+        gone_entities = []
         devices = coordinator.data.get("devices", {})
         # Entries deleted in Nuki: release their switches. They then show as
         # "no longer provided" and can be deleted from the UI; the registry
@@ -40,7 +115,7 @@ async def async_setup_entry(
                 # Disabled in the registry (never added) or not added yet
                 continue
             _LOGGER.info(f"Authorization {key[1]} no longer exists in Nuki, removing {entity.entity_id}")
-            hass.async_create_task(entity.async_remove())
+            gone_entities.append(entity)
         for dev_id in devices:
             # New auth entries (tracked per (dev_id, auth_id) pair)
             for auth_id in coordinator.device_data(dev_id).get("web_auth", {}):
@@ -65,8 +140,14 @@ async def async_setup_entry(
                 if present and (dev_id, kind) not in known:
                     known.add((dev_id, kind))
                     new.extend(cls(coordinator, dev_id) for cls in classes)
-        if new:
-            async_add_entities(new)
+        if gone_entities:
+            hass.async_create_task(_swap(gone_entities, new))
+        else:
+            for entity in new:
+                if isinstance(entity, AuthEntry):
+                    _adopt_registry_row(entity)
+            if new:
+                async_add_entities(new)
 
     _add_new()
     entry.async_on_unload(coordinator.async_add_listener(_add_new))
@@ -109,6 +190,30 @@ class AuthEntry(NukiEntity, SwitchEntity):
         if "id" not in self.auth_data:
             return False
         return super().available
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self._remember_slot()
+
+    @callback
+    def _handle_coordinator_update(self):
+        self._remember_slot()
+        super()._handle_coordinator_update()
+
+    def _remember_slot(self):
+        """Keep the lock-side identity of this entry on its registry row."""
+        try:
+            slot = auth_slot(self.auth_data)
+            row = self.registry_entry
+            if slot is None or row is None:
+                return
+            wanted = {AUTH_SLOT_OPTION: slot, AUTH_SEEN_OPTION: dt_util.now().date().isoformat()}
+            if (row.options.get(DOMAIN) or {}) == wanted:
+                return
+            # At most one registry write per entry and day (the "seen" date)
+            er.async_get(self.hass).async_update_entity_options(self.entity_id, DOMAIN, wanted)
+        except Exception as err:
+            _LOGGER.debug("Could not store the authorization slot of %s: %s", self.entity_id, err)
 
     async def async_turn_on(self, **kwargs):
         await self.coordinator.update_web_auth(self.device_id, self.auth_data, dict(enabled=True))

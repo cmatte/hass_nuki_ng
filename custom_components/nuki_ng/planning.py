@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 BRIDGE_CALLBACK_SLOTS = 3
 BRIDGE_CALLBACK_CHECK = timedelta(minutes=5)
@@ -69,6 +69,56 @@ def auth_object_id(auth: dict, auth_id) -> str:
     """
     name = auth.get("name") or "undefined"
     return f"{name} {auth.get('authId') or auth_id}"
+
+
+# Entity registry option (under the integration's domain) that remembers which
+# lock-side entry an authorization switch stands for.
+AUTH_SLOT_OPTION = "auth_slot"
+
+
+def auth_slot(auth: dict) -> dict | None:
+    """What identifies an authorization on the lock itself.
+
+    Nuki Web's own ``id`` of an entry is not stable: a sync can drop an entry
+    from the Web list and bring it back under a new ``id``, while the lock still
+    holds the same entry (same type, same ``authId``, same name). None for an
+    entry that has no ``authId`` yet (not synced to the lock).
+    """
+    auth_id = auth.get("authId")
+    if auth_id is None:
+        return None
+    return {"type": auth.get("type"), "auth_id": auth_id, "name": auth.get("name")}
+
+
+# A switch is re-linked only if its entry was still listed this recently: a
+# long-deleted entry must not hand its switch to whatever reuses its slot.
+AUTH_SEEN_OPTION = "auth_seen"
+AUTH_RELINK_DAYS = 7
+
+
+def adoptable_auth_row(slot: dict | None, rows: list, live_unique_ids: set, today, max_days: int = AUTH_RELINK_DAYS) -> str | None:
+    """Registry row a re-created authorization takes over, or None.
+
+    ``rows`` are ``(entity_id, unique_id, stored slot, last seen ISO date)`` of
+    this lock's authorization switches; ``today`` is a ``datetime.date``. Only a
+    row whose Nuki Web entry is gone (``unique_id`` not live), whose stored slot
+    is the same entry, name included, and that was listed within ``max_days``
+    qualifies: a different person's new code on a reused keypad slot must not
+    inherit a switch that automations address. Ambiguity adopts nothing.
+    """
+    if not slot:
+        return None
+    matches = []
+    for entity_id, unique_id, stored, seen in rows:
+        if unique_id in live_unique_ids or stored != slot:
+            continue
+        try:
+            age = (today - date.fromisoformat(seen)).days
+        except (TypeError, ValueError):
+            continue
+        if 0 <= age <= max_days:
+            matches.append(entity_id)
+    return matches[0] if len(matches) == 1 else None
 
 
 def removed_auths(known: set, device_auths: dict, fetched_ok: dict) -> set:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from conftest import planning
 
 HOOK = "http://ha.example:8123/api/webhook/nuki_ng_bridge_hook_x"
@@ -235,3 +237,65 @@ def test_no_deprecated_registry_lookups_in_the_integration():
         if re.search(r"\.async_get_device\(", line)
     ]
     assert hits == []
+
+
+class TestAuthSlot:
+    def test_slot_is_the_lock_side_identity(self):
+        auth = {"id": "web1", "authId": 1, "type": 13, "name": "Anna (Code)", "code": 123456}
+        assert planning.auth_slot(auth) == {"type": 13, "auth_id": 1, "name": "Anna (Code)"}
+
+    def test_never_holds_the_pin(self):
+        slot = planning.auth_slot({"authId": 1, "type": 13, "name": "x", "code": 123456})
+        assert "code" not in slot and 123456 not in slot.values()
+
+    def test_entry_not_yet_on_the_lock_has_no_slot(self):
+        assert planning.auth_slot({"id": "web1", "name": "x", "type": 13}) is None
+
+
+class TestAdoptableAuthRow:
+    SLOT = {"type": 13, "auth_id": 1, "name": "Anna (Code)"}
+    TODAY = date(2026, 12, 22)
+    SEEN = "2026-12-22"
+
+    def pick(self, slot, rows, live=frozenset()):
+        return planning.adoptable_auth_row(slot, rows, set(live), self.TODAY)
+
+    def test_recreated_entry_takes_over_its_orphan_row(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", self.SLOT, self.SEEN),
+                ("switch.ben_code_3", "nuki-9-b_auth_entry", {"type": 13, "auth_id": 3, "name": "Ben (Code)"}, self.SEEN)]
+        assert self.pick(self.SLOT, rows, {"nuki-9-b_auth_entry"}) == "switch.anna_code_1"
+
+    def test_live_row_is_never_taken(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", self.SLOT, self.SEEN)]
+        assert self.pick(self.SLOT, rows, {"nuki-9-old_auth_entry"}) is None
+
+    def test_other_name_on_the_same_keypad_slot_is_a_new_switch(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", self.SLOT, self.SEEN)]
+        assert self.pick(dict(self.SLOT, name="Carl (Code)"), rows) is None
+
+    def test_other_type_with_the_same_number_is_a_new_switch(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", self.SLOT, self.SEEN)]
+        assert self.pick(dict(self.SLOT, type=0), rows) is None
+
+    def test_row_without_a_stored_slot_is_never_taken(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", None, None)]
+        assert self.pick(self.SLOT, rows) is None
+
+    def test_entry_gone_for_a_week_is_still_relinked(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", self.SLOT, "2026-12-15")]
+        assert self.pick(self.SLOT, rows) == "switch.anna_code_1"
+
+    def test_long_gone_entry_does_not_hand_over_its_switch(self):
+        rows = [("switch.anna_code_1", "nuki-9-old_auth_entry", self.SLOT, "2026-12-14")]
+        assert self.pick(self.SLOT, rows) is None
+
+    def test_unknown_or_future_seen_date_adopts_nothing(self):
+        for seen in (None, "garbage", "2026-12-23"):
+            assert self.pick(self.SLOT, [("switch.a", "nuki-9-o_auth_entry", self.SLOT, seen)]) is None
+
+    def test_two_candidates_adopt_nothing(self):
+        rows = [("switch.a", "nuki-9-o1_auth_entry", self.SLOT, self.SEEN), ("switch.a_2", "nuki-9-o2_auth_entry", self.SLOT, self.SEEN)]
+        assert self.pick(self.SLOT, rows) is None
+
+    def test_no_slot_adopts_nothing(self):
+        assert self.pick(None, [("switch.a", "u", None, self.SEEN)]) is None

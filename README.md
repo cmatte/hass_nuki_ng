@@ -6,6 +6,9 @@
 > It gathers the open upstream pull requests and fork fixes, plus fixes nobody had shipped yet.
 > Requires Home Assistant 2026.10 or newer.
 
+### 0.6.8
+* An authorization that Nuki Web drops from its list and brings back under a new Nuki Web id (seen after a sync: the lock still holds the same entry) keeps its switch and entity id, instead of coming back as a second entity (`…_2`) next to a dead one. The lock-side identity of each entry (type, authorization id, name; never the PIN) is remembered on the entity; a different name on a reused keypad slot, or an entry gone for more than 7 days, still gets a new switch. Pairs that split before this version (a dead switch next to a `…_2`) are not merged: delete the dead entity and rename the new one once
+
 ### 0.6.7
 * State, Door State and Door Security State sensors are enum sensors with translated states (English, German), contributed by @33bca in #1. **Their state values change** to keys: e.g. `locked`, `lock_n_go`, `door_closed`, `closed_and_locked` (were "unlocked (lock 'n' go)", "door closed", "Closed & Locked"). Automations or templates that compare these sensors' states need the new values; the UI shows the translated text
 * The keys come from the numeric Nuki state code, so bridge and Nuki Web give the same value and Opener states (`online`, `ring_to_open_active`, `open`, …) are covered; an unknown code shows as unknown instead of an error

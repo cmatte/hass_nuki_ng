@@ -13,6 +13,9 @@ import sys
 import types
 from pathlib import Path
 
+# Decided before any test stubs "homeassistant" in sys.modules.
+REAL_HA = importlib.util.find_spec("homeassistant") is not None
+
 COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "nuki_ng"
 
 _pkg = types.ModuleType("nuki_ng_under_test")

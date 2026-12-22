@@ -33,9 +33,7 @@ def _stub(name, **attrs):
 
 
 def _load_nuki():
-    try:
-        import homeassistant  # noqa: F401  (real HA: nothing to stub)
-    except ImportError:
+    if not conftest.REAL_HA:  # real HA: nothing to stub
         _stub("homeassistant")
         _stub("homeassistant.helpers")
         _stub("homeassistant.components")
