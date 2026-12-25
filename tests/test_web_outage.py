@@ -91,11 +91,8 @@ class FakeApi:
             raise HAError("timeout")
         return {7: {"id": 7, "name": "A"}}
 
-    async def web_get_last_unlock_log(self, web_id):
-        return {"name": "A"}
-
-    async def web_get_last_log(self, web_id):
-        return {"name": "A"}
+    async def web_get_logs(self, web_id):
+        return {"name": "A"}, {"name": "A"}
 
 
 class FakeDevice:
@@ -329,3 +326,41 @@ def test_sync_on_start_skips_disabled_devices_via_supported_lookup():
     coord.async_request_refresh = refresh
     asyncio.run(coord.sync_on_start())
     assert synced == [int("1a2b", 16)]
+
+
+def test_one_web_log_request_for_both_sensors():
+    from unittest.mock import AsyncMock, Mock
+
+    api = nuki.NukiInterface(None, web_token="test")
+    client = Mock()
+    client.get.return_value = [
+        {"deviceType": 0, "action": 2, "date": "2026-01-02Z", "name": "A"},
+        {"deviceType": 0, "action": 1, "date": "2026-01-01Z", "name": "B"},
+    ]
+    api.web_async_json = AsyncMock(side_effect=lambda cb: cb(client, {}))
+    last, unlock = asyncio.run(api.web_get_logs(42))
+    client.get.assert_called_once_with(api.web_url("/smartlock/42/log"), headers={})
+    assert last == {"action": "lock", "timestamp": "2026-01-02+00:00", "name": "A"}
+    assert unlock == {"action": "unlock", "timestamp": "2026-01-01+00:00", "name": "B"}
+
+
+def test_empty_history_clears_both_sensors():
+    from unittest.mock import AsyncMock
+
+    api = nuki.NukiInterface(None, web_token="test")
+    api.web_async_json = AsyncMock(return_value=[])
+    assert asyncio.run(api.web_get_logs(42)) == ({}, {})
+
+
+def test_failed_log_request_preserves_both_previous_values():
+    from unittest.mock import AsyncMock
+
+    api = FakeApi()
+    coord = coordinator(api)
+    api.web_get_logs = AsyncMock(return_value=({"name": "A"}, {"name": "B"}))
+    poll(coord)
+    api.web_get_logs.assert_awaited_once()
+    api.web_get_logs.side_effect = HAError("offline")
+    device = poll(coord)["devices"][LOCK["nukiId"]]
+    assert device["last_log"] == {"name": "A"}
+    assert device["last_unlock_log"] == {"name": "B"}
