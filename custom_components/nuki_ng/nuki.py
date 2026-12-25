@@ -12,6 +12,7 @@ from homeassistant.helpers.network import get_url
 from homeassistant.components import webhook
 from homeassistant.exceptions import HomeAssistantError
 
+import asyncio
 import requests
 import logging
 import json
@@ -427,6 +428,7 @@ class NukiInterface:
 class NukiCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry, config: dict):
         self.entry = entry
+        self._config_lock = asyncio.Lock()
         self._pending_syncs = {}
         self._web_failed_at = None
         self._device_web_state = {}
@@ -757,10 +759,23 @@ class NukiCoordinator(DataUpdateCoordinator):
         await self.async_request_refresh()
 
     async def update_config(self, dev_id: str, name: str, changes: dict):
-        data = self.data
-        obj = data["devices"].get(dev_id, {}).get(name)
-        for key in changes:
-            obj[key] = changes[key]
-        _LOGGER.debug(f"Updating config: {name}: {changes} = {obj}")
-        await self.api.web_update_config(self.web_id(dev_id), name, obj)
-        self.async_set_updated_data(data)
+        """Submit a snapshot and publish only confirmed fields to the latest state."""
+        if name not in ("config", "advancedConfig", "openerAdvancedConfig"):
+            raise HomeAssistantError("Unknown Nuki configuration section")
+        changes = dict(changes)
+        async with self._config_lock:
+            current = self.device_data(dev_id).get(name)
+            if not isinstance(current, dict) or not self.api.can_web():
+                raise HomeAssistantError("Nuki configuration is unavailable")
+
+            web_id = self.web_id(dev_id)
+            await self.api.web_update_config(web_id, name, {**current, **changes})
+
+            # A webhook or a poll may have replaced the device while awaiting the POST.
+            device = self.device_data(dev_id)
+            latest = device.get(name)
+            if not isinstance(latest, dict) or self.web_id(dev_id) != web_id:
+                return
+            updated = {**device, name: {**latest, **changes}}
+            devices = {**self.data["devices"], dev_id: updated}
+            self.async_set_updated_data({**self.data, "devices": devices})
